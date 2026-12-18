@@ -35,6 +35,8 @@ import java.sql.SQLException;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Additional tests for {@link WalReplicationStream} to improve coverage. */
 class WalReplicationStreamAdditionalTest {
@@ -210,9 +212,8 @@ class WalReplicationStreamAdditionalTest {
 
         byte[] data = "{\"unclosed".getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
-        @SuppressWarnings("unchecked")
-        List<WalChange> changes = (List<WalChange>) method.invoke(stream, (Object) data);
-        assertThat(changes).isEmpty();
+        assertThatThrownBy(() -> method.invoke(stream, (Object) data))
+                .hasCauseInstanceOf(SQLException.class);
     }
 
     // ---- advanceSlot tests ----
@@ -433,126 +434,49 @@ class WalReplicationStreamAdditionalTest {
         assertThat(stream.isRunning()).isFalse();
     }
 
-    // ---- extractJsonStringField edge cases ----
-
-    @Test
-    void testExtractJsonStringFieldWithNoColon() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "extractJsonStringField", String.class, String.class);
-        method.setAccessible(true);
-
-        String result = (String) method.invoke(stream, "\"field_name\"", "field_name");
-        assertThat(result).isNull();
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "{\"table_name\"}",
+                "{\"table_name\":",
+                "{\"table_name\":[1,2,3],\"op_type\":\"INSERT\"}",
+                "{\"table_name\":\"truncated",
+                "{\"columns_val\"}",
+                "{\"columns_val\":\"value\"}",
+                "{\"columns_val\":[1,2",
+                "{\"table_name\":\"public.t\",\"op_type\":\"INSERT\",\"columns_name\":[\"id\"]}",
+                "{\"table_name\":\"public.t\",\"op_type\":\"INSERT\",\"columns_type\":[],\"columns_val\":[]}",
+                "{\"table_name\":\"public.t\",\"op_type\":\"INSERT\",\"columns_name\":[\"id\"],\"columns_type\":[],\"columns_val\":[1]}",
+                "{\"table_name\":\"public.t\",\"op_type\":\"DELETE\",\"old_keys_name\":[\"id\"],\"old_keys_type\":[\"integer\"],\"old_keys_val\":[]}",
+                "{\"table_name\":\"public.t\",\"op_type\":\"INSERT\",\"columns_name\":[\"a\",\"a\"],\"columns_type\":[\"text\",\"text\"],\"columns_val\":[1,2]}",
+                "{\"table_name\":\"public.t\",\"op_type\":\"INSERT\",\"columns_name\":[null],\"columns_type\":[\"text\"],\"columns_val\":[1]}",
+                "{\"table_name\":\"public.t\",\"op_type\":\"INSERT\",\"columns_name\":[\"a\"],\"columns_type\":[\"text\"],\"columns_val\":[\"\\ud800\"]}"
+            })
+    void invalidJsonOrMissingColumnsFailClosed(String json) {
+        assertThatThrownBy(() -> WalJsonDecoder.decode(json, "0/1", 1))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("WAL JSON");
     }
 
     @Test
-    void testExtractJsonStringFieldWithNoValueAfterColon() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "extractJsonStringField", String.class, String.class);
-        method.setAccessible(true);
-
-        String result = (String) method.invoke(stream, "\"field_name\": ", "field_name");
-        assertThat(result).isNull();
-    }
-
-    @Test
-    void testExtractJsonStringFieldWithNonStringArrayValue() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "extractJsonStringField", String.class, String.class);
-        method.setAccessible(true);
-
-        // Field value is an array, not a string
-        String result = (String) method.invoke(stream, "\"field_name\": [1, 2, 3]", "field_name");
-        assertThat(result).isNull();
-    }
-
-    @Test
-    void testExtractJsonStringFieldWithTruncatedJson() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "extractJsonStringField", String.class, String.class);
-        method.setAccessible(true);
-
-        // String value without closing quote
-        String result = (String) method.invoke(stream, "\"field_name\": \"truncated", "field_name");
-        assertThat(result).isNull();
-    }
-
-    // ---- extractJsonArray edge cases ----
-
-    @Test
-    void testExtractJsonArrayWithNoColon() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "extractJsonArray", String.class, String.class);
-        method.setAccessible(true);
-
-        @SuppressWarnings("unchecked")
-        List<String> result = (List<String>) method.invoke(stream, "\"field_name\"", "field_name");
-        assertThat(result).isEmpty();
-    }
-
-    @Test
-    void testExtractJsonArrayWithNoOpenBracket() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "extractJsonArray", String.class, String.class);
-        method.setAccessible(true);
-
-        @SuppressWarnings("unchecked")
-        List<String> result =
-                (List<String>) method.invoke(stream, "\"field_name\": \"value\"", "field_name");
-        assertThat(result).isEmpty();
-    }
-
-    @Test
-    void testExtractJsonArrayWithNoCloseBracket() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "extractJsonArray", String.class, String.class);
-        method.setAccessible(true);
-
-        @SuppressWarnings("unchecked")
-        List<String> result =
-                (List<String>) method.invoke(stream, "\"field_name\": [1, 2", "field_name");
-        assertThat(result).isEmpty();
-    }
-
-    @Test
-    void testExtractJsonArrayWithUnquotedValues() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "extractJsonArray", String.class, String.class);
-        method.setAccessible(true);
-
-        @SuppressWarnings("unchecked")
-        List<String> result = (List<String>) method.invoke(stream, "\"nums\": [1, 2, 3]", "nums");
-        assertThat(result).hasSize(3);
-        assertThat(result).containsExactly("1", "2", "3");
-    }
-
-    @Test
-    void testExtractJsonArrayWithEmptyArray() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "extractJsonArray", String.class, String.class);
-        method.setAccessible(true);
-
-        @SuppressWarnings("unchecked")
-        List<String> result = (List<String>) method.invoke(stream, "\"nums\": []", "nums");
-        assertThat(result).isEmpty();
+    void escapedNamesAndScalarValuesSurviveBatchFraming() throws Exception {
+        String event =
+                "{\"table_name\":\"public.t\\\"1\",\"op_type\":\"INSERT\","
+                        + "\"extra\":{\"op_type\":\"UPDATE\"},"
+                        + "\"columns_val\":[\"'a}\\\"{,]'\",123456789123456789.00,true],"
+                        + "\"columns_name\":[\"a\\\"b,c\",\"price\",\"flag\"],"
+                        + "\"columns_type\":[\"text\",\"numeric\",\"boolean\"]}";
+        List<WalChange> changes =
+                WalJsonDecoder.decodeBatch("head" + event + "separator" + event, "0/1");
+        assertThat(changes).hasSize(2);
+        for (WalChange change : changes) {
+            assertThat(change.getRawData()).isEqualTo(event);
+            assertThat(change.getTable()).isEqualTo("t\"1");
+            assertThat(change.getAfterColumns().get(0).getColumnName()).isEqualTo("a\"b,c");
+            assertThat(change.getAfterColumns())
+                    .extracting(WalChange.ColumnValue::getValue)
+                    .containsExactly("a}\"{,]", "123456789123456789.00", "true");
+        }
     }
 
     // ---- parseChangeData with COMMIT and CSN parsing ----
@@ -596,75 +520,22 @@ class WalReplicationStreamAdditionalTest {
         assertThat(change.getType()).isEqualTo(WalChange.ChangeType.INSERT);
     }
 
-    // ---- parseJsonColumns with missing types/values ----
-
-    @Test
-    void testParseJsonColumnsWithNullTypesAndValues() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "parseJsonColumns", String.class, String.class, String.class, String.class);
-        method.setAccessible(true);
-
-        String json = "{\"columns_name\":[\"id\"],\"nonexistent_type\":[],\"nonexistent_val\":[]}";
-
-        @SuppressWarnings("unchecked")
-        List<WalChange.ColumnValue> result =
-                (List<WalChange.ColumnValue>)
-                        method.invoke(
-                                stream,
-                                json,
-                                "columns_name",
-                                "nonexistent_type",
-                                "nonexistent_val");
-        assertThat(result).hasSize(1);
-        assertThat(result.get(0).getColumnName()).isEqualTo("id");
-        assertThat(result.get(0).getTypeOid()).isEqualTo(25); // text fallback
-    }
-
-    @Test
-    void testParseJsonColumnsWithNullNameArray() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod(
-                        "parseJsonColumns", String.class, String.class, String.class, String.class);
-        method.setAccessible(true);
-
-        String json = "{}";
-
-        @SuppressWarnings("unchecked")
-        List<WalChange.ColumnValue> result =
-                (List<WalChange.ColumnValue>)
-                        method.invoke(
-                                stream,
-                                json,
-                                "nonexistent_name",
-                                "nonexistent_type",
-                                "nonexistent_val");
-        assertThat(result).isEmpty();
-    }
-
     // ---- mapTypeNameToOid additional types ----
 
     @Test
-    void testMapTypeNameToOidAdditionalTypes() throws Exception {
-        WalReplicationStream stream = createStream(1);
-        Method method =
-                WalReplicationStream.class.getDeclaredMethod("mapTypeNameToOid", String.class);
-        method.setAccessible(true);
-
-        assertThat(method.invoke(stream, "int")).isEqualTo(23);
-        assertThat(method.invoke(stream, "int4")).isEqualTo(23);
-        assertThat(method.invoke(stream, "int8")).isEqualTo(20);
-        assertThat(method.invoke(stream, "int2")).isEqualTo(21);
-        assertThat(method.invoke(stream, "bool")).isEqualTo(16);
-        assertThat(method.invoke(stream, "float4")).isEqualTo(700);
-        assertThat(method.invoke(stream, "float8")).isEqualTo(701);
-        assertThat(method.invoke(stream, "decimal")).isEqualTo(1700);
-        assertThat(method.invoke(stream, "varchar")).isEqualTo(1043);
-        assertThat(method.invoke(stream, "char")).isEqualTo(1042);
-        assertThat(method.invoke(stream, "timestamp")).isEqualTo(1114);
-        assertThat(method.invoke(stream, "timestamptz")).isEqualTo(1184);
+    void testMapTypeNameToOidAdditionalTypes() {
+        assertThat(WalJsonDecoder.mapTypeNameToOid("int")).isEqualTo(23);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("int4")).isEqualTo(23);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("int8")).isEqualTo(20);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("int2")).isEqualTo(21);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("bool")).isEqualTo(16);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("float4")).isEqualTo(700);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("float8")).isEqualTo(701);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("decimal")).isEqualTo(1700);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("varchar")).isEqualTo(1043);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("char")).isEqualTo(1042);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("timestamp")).isEqualTo(1114);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("timestamptz")).isEqualTo(1184);
     }
 
     // ---- parseJsonChange with unknown op_type ----
@@ -696,10 +567,8 @@ class WalReplicationStreamAdditionalTest {
                         "parseChangeData", String.class, long.class, String.class);
         method.setAccessible(true);
 
-        // Starts with { but has no table_name or op_type
-        WalChange change = (WalChange) method.invoke(stream, "0/1", 100, "{invalid json}");
-        // table_name and op_type are null, so type is not set by parseJsonChange
-        assertThat(change).isNotNull();
+        assertThatThrownBy(() -> method.invoke(stream, "0/1", 100, "{invalid json}"))
+                .hasCauseInstanceOf(SQLException.class);
     }
 
     // ---- readChangesFromSqlFunction with parallel decode ----

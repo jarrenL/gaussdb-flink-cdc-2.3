@@ -21,7 +21,7 @@ package com.ververica.cdc.connectors.gaussdb;
 import java.util.HashMap;
 import java.util.Map;
 
-final class TestConfig {
+public final class TestConfig {
     static Map<String, String> options() {
         Map<String, String> p = new HashMap<>();
         p.put("hcs.cms-endpoints", "cms-a:8000,cms-b:8001");
@@ -36,7 +36,7 @@ final class TestConfig {
         return p;
     }
 
-    static GaussDBConfig config() {
+    public static GaussDBConfig config() {
         return new GaussDBConfig(options());
     }
 }

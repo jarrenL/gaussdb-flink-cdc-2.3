@@ -145,7 +145,7 @@ class HcsMultiPrimaryProtocolTest {
         return f.get(target);
     }
 
-    private static class Session {
+    static class Session {
         final Deque<byte[]> packets = new ArrayDeque<>();
         final List<byte[]> replies = new ArrayList<>();
         final com.huawei.gaussdb.jdbc.replication.MultiPrimaryReplicationStream nativeStream;

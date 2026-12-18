@@ -1,5 +1,26 @@
 # 验证记录
 
+## 2026-12-18 WAL JSON 解码和故障诊断
+
+以 `2d21c03` 为对照，使用 507 驱动、受控 CopyDual 和合成事务，在旧代码上复现了
+引号多出反斜杠、逗号导致 `stock` 转换 `1.00` 失败、旧镜像截断和带 SQL 单引号的
+文本 `null` 被误判。修复后，官方 CDC 2.3 JSON 和 RowData 均通过 910–919 连续行校验。
+另验证 UPDATE/DELETE 旧镜像、Unicode 转义、磁盘合并和异常后不能越过坏帧或提前 ACK。
+
+只开连接器 ERROR 的 Log4j2 测试中观察到连接失败、槽预检、原生复制启动冲突、
+一致性拒绝、列转换、WAIT_LOW、SCAN、SQL 释放、增量、状态反馈和 checkpoint ACK
+的诊断字段。异常码来自故障注入。没有连接内网目标实例，不代表 508.0.T1 实机复测结果。
+
+`scripts/verify-matrix.sh -o` 在 Flink 1.13.6、1.14.6、1.15.4、1.16.3 各通过
+194 项测试，失败、错误、跳过均为 0。JDK 11 构建，`mvn spotless:check` 和
+`git diff --check` 通过。最终包中 37 个连接器类为 Java 8 字节码，包含 Jackson Core、
+SQL Factory SPI，未打入 Flink streaming 引擎类。Java 8 直接加载该包通过 driver-only
+和混合逗号、引号、反斜杠、换行、中文及 emoji 的 WAL 解码检查。
+
+本地 Flink 1.16.3 全量依赖包大小 35738326 字节，SHA-256 为
+`b1d52e6c0a96d58259550e2a9cd1e59b1f19ad1fd880483f2020336f66488230`。
+复测与已重建槽的对账步骤见 [WAL JSON 修复说明](docs/HCS_WAL_JSON.md)。
+
 ## 2026-11-13：最后一次 SQL 后释放会话，持续增量只保留 native 连接
 
 基于 `4be0c5e`。内网新增反馈为全量后高并发下偶发 `08006 / sslv3 alert unexpected message`，

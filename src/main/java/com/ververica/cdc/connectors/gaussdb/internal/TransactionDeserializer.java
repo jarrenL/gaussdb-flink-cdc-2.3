@@ -35,9 +35,12 @@ import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Expands a committed batch within one CDC fetcher emission/offset critical section. */
 public final class TransactionDeserializer<T> implements DebeziumDeserializationSchema<T> {
+    private static final Logger LOG = LoggerFactory.getLogger(TransactionDeserializer.class);
     private static final long serialVersionUID = 1L;
     private final DebeziumDeserializationSchema<T> delegate;
     private final List<String> requiredFields;
@@ -143,10 +146,10 @@ public final class TransactionDeserializer<T> implements DebeziumDeserialization
                                 "before",
                                 ("c".equals(op) || "r".equals(op))
                                         ? null
-                                        : image(beforeData, row.getArray("before")))
+                                        : image(beforeData, row, "before", position))
                         .put(
                                 "after",
-                                "d".equals(op) ? null : image(afterData, row.getArray("after")))
+                                "d".equals(op) ? null : image(afterData, row, "after", position))
                         .put("source", source)
                         .put("op", op)
                         .put("ts_ms", now);
@@ -197,16 +200,36 @@ public final class TransactionDeserializer<T> implements DebeziumDeserialization
         }
     }
 
-    private static Struct image(Schema schema, List<Struct> columns) {
+    private static Struct image(Schema schema, Struct change, String image, String position) {
+        List<Struct> columns = change.getArray(image);
         if (columns.isEmpty())
             throw new IllegalArgumentException("WAL row image is absent; enable full row images");
         Struct row = new Struct(schema);
-        for (Struct col : columns)
-            row.put(
-                    col.getString("name"),
-                    col.getBoolean("is_null")
-                            ? null
-                            : convert(col.getInt32("oid"), col.getString("value")));
+        for (Struct col : columns) {
+            try {
+                row.put(
+                        col.getString("name"),
+                        col.getBoolean("is_null")
+                                ? null
+                                : convert(col.getInt32("oid"), col.getString("value")));
+            } catch (RuntimeException e) {
+                // Conversion runs on the CDC fetcher, outside poll() and without the task's clock.
+                String message =
+                        "GaussDB WAL column conversion failed ("
+                                + FailureDiagnostics.describe("DESERIALIZE", e, "unavailable")
+                                + ", position="
+                                + position
+                                + ", image="
+                                + image
+                                + ", column="
+                                + col.getString("name").replace('\n', ' ').replace('\r', ' ')
+                                + ", oid="
+                                + col.getInt32("oid")
+                                + ")";
+                LOG.error(message);
+                throw new IllegalArgumentException(message, e);
+            }
+        }
         return row;
     }
 

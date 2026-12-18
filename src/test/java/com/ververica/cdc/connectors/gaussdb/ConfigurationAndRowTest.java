@@ -225,6 +225,35 @@ class ConfigurationAndRowTest {
     }
 
     @Test
+    void invalidTypedValueReportsFetcherPhaseAndPositionWithoutCopyingTheValue() {
+        WalChange change =
+                WalChange.insert(
+                        POS,
+                        1,
+                        "public",
+                        "t",
+                        Arrays.asList(col("id", 23, "911"), col("stock", 23, "1.00")));
+        List<String> rows = new ArrayList<>();
+        TransactionDeserializer<String> decoder =
+                new TransactionDeserializer<>(
+                        new JsonDebeziumDeserializationSchema(), Collections.emptyList());
+        assertThatThrownBy(
+                        () ->
+                                decoder.deserialize(
+                                        CommittedBatch.create(
+                                                TestConfig.config(),
+                                                Collections.singletonList(change),
+                                                POS),
+                                        collector(rows)))
+                .hasMessageContaining(
+                        "phase=DESERIALIZE, sqlState=unavailable, errorCode=unavailable, statusFeedbackAgeMs=unavailable")
+                .hasMessageContaining("position=" + POS + ", image=after, column=stock, oid=23")
+                .hasMessageNotContaining("1.00")
+                .hasRootCauseInstanceOf(NumberFormatException.class);
+        assertThat(rows).isEmpty();
+    }
+
+    @Test
     void missingTypedColumnsFailInsteadOfFabricatingNulls() {
         RowType type =
                 (RowType)

@@ -52,6 +52,8 @@ class ReplicationStatusTaskTest {
         final ScheduledExecutorService timer;
         final GaussDBSourceTask task;
         Runnable tick;
+        SQLException connectFailure;
+        SQLException slotFailure;
 
         Harness(boolean manual) throws Exception {
             options.put("scan.snapshot.storage", "disk");
@@ -62,12 +64,16 @@ class ReplicationStatusTaskTest {
             timer = manual ? mock(ScheduledExecutorService.class) : null;
             task =
                     new GaussDBSourceTask() {
-                        protected Connection connect(GaussDBConfig config) {
+                        protected Connection connect(GaussDBConfig config) throws SQLException {
+                            if (connectFailure != null) throw connectFailure;
                             return sql;
                         }
 
                         protected void prepareInitialSlot(
-                                GaussDBConfig config, Connection connection, String restored) {}
+                                GaussDBConfig config, Connection connection, String restored)
+                                throws SQLException {
+                            if (slotFailure != null) throw slotFailure;
+                        }
 
                         protected WalReplicationStream createStream(
                                 GaussDBConfig config, Connection connection) {
@@ -104,6 +110,78 @@ class ReplicationStatusTaskTest {
 
         public void close() {
             task.stop();
+        }
+    }
+
+    @Test
+    void connectionRefusalReportsDriverCodesBeforeFeedbackStarts() throws Exception {
+        try (Harness h = new Harness(true)) {
+            h.connectFailure = new SQLException("server details", "08001", 123);
+            assertThatThrownBy(h::start)
+                    .hasMessageContaining(
+                            "phase=CONNECT_SQL, sqlState=08001, errorCode=123, statusFeedbackAgeMs=none")
+                    .hasMessageNotContaining("server details")
+                    .hasCause(h.connectFailure);
+            verify(h.fixture.stream, never()).initialize(anyString());
+        }
+    }
+
+    @Test
+    void slotPrecheckAndWrappedNativeConflictAreDistinct() throws Exception {
+        try (Harness h = new Harness(true)) {
+            h.slotFailure =
+                    new SQLException("Initial snapshot requires an inactive dedicated slot");
+            assertThatThrownBy(h::start)
+                    .hasMessageContaining("phase=PREPARE_SLOT, sqlState=unavailable, errorCode=0")
+                    .hasCause(h.slotFailure);
+            verify(h.sql).close();
+            verify(h.fixture.stream, never()).initialize(anyString());
+        }
+        try (Harness h = new Harness(true)) {
+            h.options.put("scan.startup.mode", "incremental");
+            SQLException driver = new SQLException("slot busy", "55006", 456);
+            doThrow(
+                            new SQLException(
+                                    "native init failed",
+                                    new java.lang.reflect.InvocationTargetException(driver)))
+                    .when(h.fixture.stream)
+                    .initialize(anyString());
+            assertThatThrownBy(h::start)
+                    .hasMessageContaining(
+                            "phase=START_REPLICATION, sqlState=55006, errorCode=456, statusFeedbackAgeMs=none")
+                    .hasMessageNotContaining("slot busy")
+                    .hasRootCause(driver);
+            verify(h.sql).close();
+            verify(h.fixture.stream).close();
+        }
+    }
+
+    @Test
+    void reportingStreamAndCheckpointFailuresDoesNotAcknowledgeFailedReads() throws Exception {
+        try (Harness h = new Harness(true)) {
+            h.options.put("scan.startup.mode", "incremental");
+            h.start();
+            h.task.poll();
+            h.tick.run();
+            when(h.fixture.stream.readChanges(anyInt()))
+                    .thenThrow(new SQLException("failed", "08006", 321));
+            assertThatThrownBy(h.task::poll)
+                    .hasMessageContaining("phase=STREAM, sqlState=08006, errorCode=321")
+                    .hasMessageMatching(".*statusFeedbackAgeMs=[0-9]+.*");
+            verify(h.fixture.stream, never()).acknowledgeLsn(anyString());
+        }
+        try (Harness h = new Harness(true)) {
+            h.options.put("scan.startup.mode", "incremental");
+            h.start();
+            h.task.poll();
+            when(h.fixture.stream.getLastLsn()).thenReturn(InitialSnapshotTest.TAIL);
+            when(h.fixture.stream.readChanges(anyInt())).thenReturn(Collections.emptyList());
+            SourceRecord event = h.task.poll().get(0);
+            doThrow(new SQLException("feedback failed", "08006", 120))
+                    .when(h.fixture.stream)
+                    .acknowledgeLsn(anyString());
+            assertThatThrownBy(() -> h.task.commitRecord(event))
+                    .hasMessageContaining("phase=CHECKPOINT_ACK, sqlState=08006, errorCode=120");
         }
     }
 
@@ -271,6 +349,7 @@ class ReplicationStatusTaskTest {
             h.tick.run();
             assertThatThrownBy(h.task::poll)
                     .hasMessageContaining("status feedback failed")
+                    .hasMessageContaining("phase=STATUS_FEEDBACK")
                     .hasMessageContaining("sqlState=08006");
             verify(h.fixture.jdbc, never()).validateSignalTable();
             verify(h.fixture.stream, never()).acknowledgeLsn(anyString());
@@ -367,6 +446,7 @@ class ReplicationStatusTaskTest {
             doThrow(new SQLException("SQL close failed", "08006")).when(h.sql).close();
             h.start();
             assertThatThrownBy(h.task::poll)
+                    .hasMessageContaining("phase=RELEASE_SQL")
                     .hasMessageContaining("sqlState=08006")
                     .hasRootCauseMessage("SQL close failed");
             assertScratchEmpty();

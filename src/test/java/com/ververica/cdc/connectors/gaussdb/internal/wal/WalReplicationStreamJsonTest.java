@@ -155,21 +155,21 @@ class WalReplicationStreamJsonTest {
 
     @Test
     void testMapTypeNameToOid() throws Exception {
-        assertThat(invokeMapTypeNameToOid("integer")).isEqualTo(23);
-        assertThat(invokeMapTypeNameToOid("bigint")).isEqualTo(20);
-        assertThat(invokeMapTypeNameToOid("smallint")).isEqualTo(21);
-        assertThat(invokeMapTypeNameToOid("boolean")).isEqualTo(16);
-        assertThat(invokeMapTypeNameToOid("real")).isEqualTo(700);
-        assertThat(invokeMapTypeNameToOid("double precision")).isEqualTo(701);
-        assertThat(invokeMapTypeNameToOid("numeric")).isEqualTo(1700);
-        assertThat(invokeMapTypeNameToOid("character varying")).isEqualTo(1043);
-        assertThat(invokeMapTypeNameToOid("character")).isEqualTo(1042);
-        assertThat(invokeMapTypeNameToOid("text")).isEqualTo(25);
-        assertThat(invokeMapTypeNameToOid("timestamp without time zone")).isEqualTo(1114);
-        assertThat(invokeMapTypeNameToOid("timestamp with time zone")).isEqualTo(1184);
-        assertThat(invokeMapTypeNameToOid("date")).isEqualTo(1082);
-        assertThat(invokeMapTypeNameToOid("unknown_type")).isEqualTo(25); // fallback
-        assertThat(invokeMapTypeNameToOid(null)).isEqualTo(25); // null fallback
+        assertThat(WalJsonDecoder.mapTypeNameToOid("integer")).isEqualTo(23);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("bigint")).isEqualTo(20);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("smallint")).isEqualTo(21);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("boolean")).isEqualTo(16);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("real")).isEqualTo(700);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("double precision")).isEqualTo(701);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("numeric")).isEqualTo(1700);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("character varying")).isEqualTo(1043);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("character")).isEqualTo(1042);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("text")).isEqualTo(25);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("timestamp without time zone")).isEqualTo(1114);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("timestamp with time zone")).isEqualTo(1184);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("date")).isEqualTo(1082);
+        assertThat(WalJsonDecoder.mapTypeNameToOid("unknown_type")).isEqualTo(25); // fallback
+        assertThat(WalJsonDecoder.mapTypeNameToOid(null)).isEqualTo(25); // null fallback
     }
 
     @Test
@@ -261,26 +261,6 @@ class WalReplicationStreamJsonTest {
                         "parseChangeData", String.class, long.class, String.class);
         method.setAccessible(true);
         return (WalChange) method.invoke(stream, lsn, xid, data);
-    }
-
-    private int invokeMapTypeNameToOid(String typeName) throws Exception {
-        java.sql.Connection conn = org.mockito.Mockito.mock(java.sql.Connection.class);
-        WalReplicationStream stream =
-                new WalReplicationStream(
-                        conn,
-                        "jdbc:gaussdb://localhost:8000/test",
-                        "root",
-                        "pass",
-                        "slot",
-                        "mppdb_decoding",
-                        1,
-                        "b",
-                        false,
-                        1000);
-        java.lang.reflect.Method method =
-                WalReplicationStream.class.getDeclaredMethod("mapTypeNameToOid", String.class);
-        method.setAccessible(true);
-        return (int) method.invoke(stream, typeName);
     }
 
     private java.util.Properties invokeBuildSlotOptions(WalReplicationStream stream)

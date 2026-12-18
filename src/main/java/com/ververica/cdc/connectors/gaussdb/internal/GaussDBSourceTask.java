@@ -66,29 +66,53 @@ public class GaussDBSourceTask extends SourceTask {
 
     @Override
     public void start(Map<String, String> properties) {
-        config = new GaussDBConfig(properties);
-        Map<String, Object> offset = context.offsetStorageReader().offset(config.partition());
-        if (offset != null) config.validateSnapshotOffset(offset);
-        if (config.initialSnapshot() && offset == null) config.requireSnapshotExperimentOptIn();
-        lastRead =
-                offset == null ? ReplicationPosition.MULTI_PRIMARY_START : requirePosition(offset);
-        acknowledged = lastRead;
+        statusFailure = null;
+        lastStatusFeedbackNanos = 0;
+        String phase = "VALIDATE_START";
         try {
+            config = new GaussDBConfig(properties);
+            Map<String, Object> offset = context.offsetStorageReader().offset(config.partition());
+            if (offset != null) config.validateSnapshotOffset(offset);
+            snapshotPending = config.initialSnapshot() && offset == null;
+            if (snapshotPending) {
+                phase = "CHECK_CONSISTENCY";
+                config.requireSnapshotExperimentOptIn();
+            }
+            lastRead =
+                    offset == null
+                            ? ReplicationPosition.MULTI_PRIMARY_START
+                            : requirePosition(offset);
+            acknowledged = lastRead;
+            phase = "CONNECT_SQL";
             sqlConnection = connect(config);
-            if (config.initialSnapshot())
+            if (config.initialSnapshot()) {
+                phase = "PREPARE_SLOT";
                 prepareInitialSlot(config, sqlConnection, offset == null ? null : lastRead);
+            }
+            phase = "START_REPLICATION";
             stream = createStream(config, sqlConnection);
             stream.setHcsMultiPrimary(true, config.replicationAuthentication());
             stream.initialize(lastRead);
-            snapshotPending = config.initialSnapshot() && offset == null;
-            if (!snapshotPending) releaseSqlConnection();
+            if (!snapshotPending) {
+                phase = "RELEASE_SQL";
+                releaseSqlConnection();
+            }
+            phase = "START_FEEDBACK";
             running = true;
             publication = null;
             initialProgress = true;
             startStatusUpdates();
         } catch (Exception e) {
+            String message =
+                    "Could not start GaussDB HCS native replication ("
+                            + diagnostics(phase, e)
+                            + ")";
+            LOG.error(message);
+            if (e instanceof IllegalArgumentException
+                    && ("VALIDATE_START".equals(phase) || "CHECK_CONSISTENCY".equals(phase)))
+                throw new IllegalArgumentException(message + ": " + e.getMessage(), e);
             stop();
-            throw new ConnectException("Could not start GaussDB HCS native replication", e);
+            throw new ConnectException(message, e);
         }
     }
 
@@ -132,8 +156,6 @@ public class GaussDBSourceTask extends SourceTask {
     }
 
     private void startStatusUpdates() {
-        statusFailure = null;
-        lastStatusFeedbackNanos = 0;
         statusExecutor = createStatusExecutor();
         int interval = config.positiveInt("replication.status.interval.ms", 1000);
         statusExecutor.scheduleWithFixedDelay(
@@ -147,11 +169,9 @@ public class GaussDBSourceTask extends SourceTask {
                     } catch (Exception failure) {
                         if (running) {
                             statusFailure = failure;
-                            LOG.warn(
-                                    "HCS replication status feedback failed ("
-                                            + statusDiagnostics(failure)
-                                            + ")",
-                                    failure);
+                            LOG.error(
+                                    "HCS replication status feedback failed ({})",
+                                    diagnostics("STATUS_FEEDBACK", failure));
                         }
                     }
                 },
@@ -176,7 +196,7 @@ public class GaussDBSourceTask extends SourceTask {
         if (failure != null)
             throw new ConnectException(
                     "HCS replication status feedback failed ("
-                            + statusDiagnostics(failure)
+                            + diagnostics("STATUS_FEEDBACK", failure)
                             + "); restart from the completed Flink checkpoint",
                     failure);
         return true;
@@ -193,6 +213,7 @@ public class GaussDBSourceTask extends SourceTask {
         }
         if (snapshotPending || publication != null) {
             InitialSnapshot snapshot = null;
+            String phase = snapshotPending ? "VALIDATING_TABLES" : "PUBLICATION";
             try {
                 SnapshotPublication current = publication;
                 if (current == null) {
@@ -208,7 +229,9 @@ public class GaussDBSourceTask extends SourceTask {
                     initialProgress = false;
                     // prepare() has completed schema verification and signal cleanup. Releasing
                     // here also avoids leaving SQL idle during potentially slow publication.
+                    phase = "RELEASE_SQL";
                     releaseSqlConnection();
+                    phase = "PUBLICATION";
                 }
                 if (!isRunningAndHealthy() || Thread.currentThread().isInterrupted())
                     throw new InterruptedException("Initial snapshot publication cancelled");
@@ -226,13 +249,8 @@ public class GaussDBSourceTask extends SourceTask {
                 throw e;
             } catch (Exception e) {
                 discardPublication(e);
-                throw new ConnectException(
-                        "HCS initial snapshot failed (phase="
-                                + (snapshot == null ? "PUBLICATION" : snapshot.getPhase())
-                                + ", "
-                                + statusDiagnostics(e)
-                                + "); restart from the completed Flink checkpoint",
-                        e);
+                if (snapshot != null && snapshotPending) phase = snapshot.getPhase();
+                throw pollFailure("HCS initial snapshot failed", phase, e);
             }
         }
         // Exit the framework's initial snapshot phase even on an idle database.
@@ -258,32 +276,29 @@ public class GaussDBSourceTask extends SourceTask {
                 return Collections.singletonList(record);
             }
         } catch (Exception e) {
-            throw new ConnectException(
-                    "GaussDB stream failed ("
-                            + statusDiagnostics(e)
-                            + "); restart from the completed Flink checkpoint",
-                    e);
+            throw pollFailure("GaussDB stream failed", "STREAM", e);
         }
         Thread.sleep(config.positiveInt("poll.interval.ms", 100));
         return Collections.emptyList();
     }
 
-    private String statusDiagnostics(Throwable failure) {
-        long last = lastStatusFeedbackNanos;
-        return sqlErrorCode(failure)
-                + ", statusFeedbackAgeMs="
-                + (last == 0 ? "none" : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - last));
+    private ConnectException pollFailure(String summary, String phase, Exception failure) {
+        String message =
+                summary
+                        + " ("
+                        + diagnostics(phase, failure)
+                        + "); restart from the completed Flink checkpoint";
+        LOG.error(message);
+        return new ConnectException(message, failure);
     }
 
-    private static String sqlErrorCode(Throwable failure) {
-        // Exception.toString()/printStackTrace() do not normally include SQLException metadata.
-        // Preserve the original cause and expose codes without copying SQL/server message text.
-        for (int depth = 0; failure != null && depth < 16; depth++, failure = failure.getCause())
-            if (failure instanceof SQLException) {
-                SQLException sql = (SQLException) failure;
-                return "sqlState=" + sql.getSQLState() + ", errorCode=" + sql.getErrorCode();
-            }
-        return "sqlState=unavailable";
+    private String diagnostics(String phase, Throwable failure) {
+        long last = lastStatusFeedbackNanos;
+        String age =
+                last == 0
+                        ? "none"
+                        : Long.toString(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - last));
+        return FailureDiagnostics.describe(phase, failure, age);
     }
 
     @Override
@@ -301,7 +316,12 @@ public class GaussDBSourceTask extends SourceTask {
             stream.acknowledgeLsn(position);
             acknowledged = position;
         } catch (Exception e) {
-            throw new ConnectException("Failed to acknowledge completed checkpoint", e);
+            String message =
+                    "Failed to acknowledge completed checkpoint ("
+                            + diagnostics("CHECKPOINT_ACK", e)
+                            + ")";
+            LOG.error(message);
+            throw new ConnectException(message, e);
         }
     }
 

@@ -17,6 +17,12 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
   <dependencies>
+    <!-- Match the Jackson core already bundled by CDC 2.3 / Kafka Connect. -->
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-core</artifactId>
+      <version>2.10.5</version>
+    </dependency>
     <!-- MVStore only: Java 8-compatible scratch key/value storage, no H2 SQL/JDBC server. -->
     <dependency>
       <groupId>com.h2database</groupId>

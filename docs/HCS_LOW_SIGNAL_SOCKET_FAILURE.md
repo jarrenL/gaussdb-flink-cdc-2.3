@@ -52,17 +52,39 @@ SQLException 的默认文本/堆栈通常不包含 SQLState 与 vendor code。�
    任务持续空转。现抛出连接失败，不忽略断流、不回退 SQL 解码、不悄悄换槽。
 4. **连接隔离检查**：初始化拒绝 SQL/native 为同一 Connection，或可观察到共用同一个
    非空 QueryExecutor。Task 字段明确命名 sqlConnection。现有专用复制连接仍由 stream 管理。
-5. **无需 INFO 的阶段诊断**：错误包含 `phase`、`sqlState`、`errorCode` 和
+5. **无需 INFO 的阶段诊断**：快照准备和发布失败时，Task 的异常包含 `phase`、`sqlState`、`errorCode` 和
    `statusFeedbackAgeMs`，保留原始异常链；状态反馈从未成功时 age 为 `none`。
    该间隔只统计独立后台反馈，不统计读流路径内的状态发送；客户端发送成功也不证明服务端
    已处理该状态，不能据此单独判断网络健康。
    阶段包括 VALIDATING_TABLES、WRITE_LOW、WAIT_LOW、SCAN、WRITE_HIGH、WAIT_HIGH、
-   VERIFY_TABLES、CLEANUP、PUBLICATION。公开错误不拼入 SQL、认证配置或服务端消息原文。
+   VERIFY_TABLES、CLEANUP、RELEASE_SQL、PUBLICATION。诊断摘要不拼入 SQL、认证配置或服务端消息原文。
 6. **生命周期清理**：stop 先停止定时调度，再关闭复制/SQL 连接；扫描失败按既有机制清理
    私有磁盘状态。仅 completed checkpoint 可以确认日志，定时反馈与本地落盘均不替代它。
 
 这是针对确定缺口的修正与真机排查增强，**尚未证明已解决该次 254 秒断流**。
 首次全量的默认一致性限制保持；未改变 LOW/HIGH 边界或 checkpoint 输出契约。
+
+## FAIL-03 补充验证与诊断范围
+
+旧版本中，启动和列转换失败绕过了快照的错误包装，增量读流也缺少阶段名。
+新版在以下路径通过连接器的 SLF4J logger 输出 ERROR 摘要，同时在抛出的异常中保留上下文。
+如果采集程序只抓取作业标准输出，请同时查 TaskManager 日志和对应尝试的异常链。
+
+| 出错位置 | `phase` |
+| --- | --- |
+| Task 启动参数、恢复位点检查，首次全量实验开关拒绝 | `VALIDATE_START`、`CHECK_CONSISTENCY` |
+| 普通 SQL 连接、initial 槽预检/创建 | `CONNECT_SQL`、`PREPARE_SLOT` |
+| 原生流检查槽、建复制连接、启动复制，包括增量槽冲突 | `START_REPLICATION` |
+| 释放 SQL、启动反馈、后台反馈失败 | `RELEASE_SQL`、`START_FEEDBACK`、`STATUS_FEEDBACK` |
+| 全量准备和发布 | 见上文，按失败时的阶段记录 |
+| 持续增量读流及其 WAL 解码、调用驱动确认 checkpoint | `STREAM`、`CHECKPOINT_ACK` |
+| CDC fetcher 构造行镜像时的列转换，如整数解析失败 | `DESERIALIZE`，附三段位点、前后镜像、列名及类型 OID |
+
+从异常链查找带 SQLSTATE 的 SQLException，避免外层无状态包装遮住底层驱动错误。
+没有 SQLSTATE 时填 `unavailable`。有 SQLException 时 `errorCode` 记录其数值（可能为 0），
+没有时填 `unavailable`。Task 还未成功发送后台反馈时 age 为 `none`，独立 fetcher
+拿不到 Task 的计时时填 `unavailable`。原始异常链可能带有驱动消息或转换失败的输入值，
+外发前需脱敏。Flink SQL 规划、Task 外配置校验、自定义反序列化器和下游算子异常不在此范围。
 
 ## 内网复测
 

@@ -55,7 +55,10 @@ class InitialSnapshotConsistencyGuardTest {
             task.initialize(context);
             assertThatThrownBy(() -> task.start(options))
                     .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("Initial snapshot is blocked");
+                    .hasMessageContaining("Initial snapshot is blocked")
+                    .hasMessageContaining("phase=CHECK_CONSISTENCY")
+                    .hasMessageContaining("sqlState=unavailable, errorCode=unavailable")
+                    .hasMessageContaining("statusFeedbackAgeMs=none");
             assertThat(connections.get()).isZero();
         }
     }

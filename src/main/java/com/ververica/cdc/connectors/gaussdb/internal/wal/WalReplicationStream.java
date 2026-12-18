@@ -512,6 +512,10 @@ public class WalReplicationStream {
      */
     public synchronized List<WalChange> readChanges(int maxChanges) throws SQLException {
         if (useReplicationApi) {
+            if ((hcsMultiPrimary || cnDecode) && !running)
+                throw new SQLException(
+                        "Ordered replication stream is no longer active; restart from checkpoint",
+                        "08006");
             return readChangesFromReplicationApi(maxChanges);
         } else {
             return readChangesFromSqlFunction(maxChanges);
@@ -665,7 +669,16 @@ public class WalReplicationStream {
                 // config value.
                 List<WalChange> batchChanges;
                 if (cnDecode || hcsMultiPrimary) {
-                    batchChanges = parseCnRecord(data, recordLsn);
+                    try {
+                        batchChanges = parseCnRecord(data, recordLsn);
+                    } catch (SQLException | RuntimeException malformed) {
+                        // readPending already consumed this frame. Never let a subsequent poll
+                        // publish the remaining transaction with the failed change missing.
+                        cnTransaction.clear();
+                        cnTransactionOpen = false;
+                        running = false;
+                        throw malformed;
+                    }
                 } else if (parallelDecodeNum > 1 && "b".equals(decodeStyle)) {
                     // Binary format: use MppdbBinaryDecoder
                     batchChanges = binaryDecoder.decodeBatch(data);
@@ -791,7 +804,7 @@ public class WalReplicationStream {
      * @param data raw bytes from readPending()
      * @return list of parsed WalChange records (usually 1, may be empty for non-data records)
      */
-    private List<WalChange> parseReplicationRecord(byte[] data) {
+    private List<WalChange> parseReplicationRecord(byte[] data) throws SQLException {
         return parseReplicationRecord(data, lastLsn);
     }
 
@@ -868,7 +881,8 @@ public class WalReplicationStream {
         }
     }
 
-    private List<WalChange> parseReplicationRecord(byte[] data, String recordLsn) {
+    private List<WalChange> parseReplicationRecord(byte[] data, String recordLsn)
+            throws SQLException {
         List<WalChange> changes = new ArrayList<>();
         if (data == null || data.length == 0) {
             return changes;
@@ -897,49 +911,13 @@ public class WalReplicationStream {
      * framing. The format is: [2-byte length prefix][JSON data] repeated, with possible
      * BEGIN/COMMIT markers.
      */
-    private List<WalChange> parseJsonBatch(byte[] data) {
+    private List<WalChange> parseJsonBatch(byte[] data) throws SQLException {
         return parseJsonBatch(data, lastLsn);
     }
 
-    private List<WalChange> parseJsonBatch(byte[] data, String recordLsn) {
-        List<WalChange> changes = new ArrayList<>();
-        String content = new String(data, java.nio.charset.StandardCharsets.UTF_8);
-
-        // The batch may contain a mix of binary headers and JSON payloads.
-        // Extract JSON objects by finding { ... } patterns
-        int i = 0;
-        while (i < content.length()) {
-            int jsonStart = content.indexOf('{', i);
-            if (jsonStart == -1) {
-                break;
-            }
-            // Find matching closing brace
-            int depth = 0;
-            int jsonEnd = jsonStart;
-            for (int j = jsonStart; j < content.length(); j++) {
-                char c = content.charAt(j);
-                if (c == '{') {
-                    depth++;
-                } else if (c == '}') {
-                    depth--;
-                }
-                if (depth == 0) {
-                    jsonEnd = j;
-                    break;
-                }
-            }
-            if (depth == 0) {
-                String jsonStr = content.substring(jsonStart, jsonEnd + 1);
-                WalChange change = parseChangeData(recordLsn, 0, jsonStr);
-                if (change != null) {
-                    changes.add(change);
-                }
-                i = jsonEnd + 1;
-            } else {
-                break;
-            }
-        }
-        return changes;
+    private List<WalChange> parseJsonBatch(byte[] data, String recordLsn) throws SQLException {
+        return WalJsonDecoder.decodeBatch(
+                new String(data, java.nio.charset.StandardCharsets.UTF_8), recordLsn);
     }
 
     /** Read changes using SQL function pg_logical_slot_peek_changes (fallback mode). */
@@ -1055,7 +1033,8 @@ public class WalReplicationStream {
      * <p>Supports both text format (BEGIN/COMMIT/INSERT/UPDATE/DELETE) and JSON format output by
      * parallel decoding.
      */
-    private WalChange parseChangeData(String lsn, long xid, String data) {
+    private WalChange parseChangeData(String lsn, long xid, String data) throws SQLException {
+        if (data.trim().startsWith("{")) return WalJsonDecoder.decode(data, lsn, xid);
         WalChange change = new WalChange();
         change.setLsn(lsn);
         change.setXid(xid);
@@ -1076,9 +1055,6 @@ public class WalReplicationStream {
                     LOG.debug("Failed to parse CSN from: {}", data);
                 }
             }
-        } else if (data.trim().startsWith("{")) {
-            // JSON format from parallel decoding
-            parseJsonChange(data, change);
         } else if (data.contains("INSERT")) {
             change.setType(WalChange.ChangeType.INSERT);
             parseTableAndColumns(data, change);
@@ -1116,224 +1092,6 @@ public class WalReplicationStream {
             }
         } catch (Exception e) {
             LOG.debug("Failed to parse table/columns from text: {}", data, e);
-        }
-    }
-
-    /**
-     * Parse JSON format change data from mppdb_decoding parallel decoding.
-     *
-     * <p>JSON format example:
-     *
-     * <pre>
-     * {
-     *   "table_name": "public.test_table",
-     *   "op_type": "INSERT",
-     *   "columns_name": ["id", "name", "age"],
-     *   "columns_type": ["integer", "character varying", "integer"],
-     *   "columns_val": ["1", "'Alice'", "25"],
-     *   "old_keys_name": ["id"],
-     *   "old_keys_type": ["integer"],
-     *   "old_keys_val": ["1"]
-     * }
-     * </pre>
-     */
-    private void parseJsonChange(String data, WalChange change) {
-        try {
-            // Simple JSON parsing without external library
-            String tableName = extractJsonStringField(data, "table_name");
-            String opType = extractJsonStringField(data, "op_type");
-
-            if (tableName != null) {
-                int dotIdx = tableName.lastIndexOf('.');
-                if (dotIdx > 0) {
-                    change.setSchema(tableName.substring(0, dotIdx));
-                    change.setTable(tableName.substring(dotIdx + 1));
-                } else {
-                    change.setTable(tableName);
-                }
-            }
-
-            if (opType != null) {
-                switch (opType.toUpperCase()) {
-                    case "INSERT":
-                        change.setType(WalChange.ChangeType.INSERT);
-                        change.setAfterColumns(
-                                parseJsonColumns(
-                                        data, "columns_name", "columns_type", "columns_val"));
-                        break;
-                    case "UPDATE":
-                        change.setType(WalChange.ChangeType.UPDATE);
-                        change.setAfterColumns(
-                                parseJsonColumns(
-                                        data, "columns_name", "columns_type", "columns_val"));
-                        change.setBeforeColumns(
-                                parseJsonColumns(
-                                        data, "old_keys_name", "old_keys_type", "old_keys_val"));
-                        break;
-                    case "DELETE":
-                        change.setType(WalChange.ChangeType.DELETE);
-                        change.setBeforeColumns(
-                                parseJsonColumns(
-                                        data, "old_keys_name", "old_keys_type", "old_keys_val"));
-                        break;
-                    default:
-                        change.setType(WalChange.ChangeType.UNKNOWN);
-                }
-            }
-        } catch (Exception e) {
-            LOG.debug("Failed to parse JSON change data: {}", data, e);
-            change.setType(WalChange.ChangeType.UNKNOWN);
-        }
-    }
-
-    /** Extract a string field value from simple JSON. */
-    private String extractJsonStringField(String json, String fieldName) {
-        String pattern = "\"" + fieldName + "\"";
-        int idx = json.indexOf(pattern);
-        if (idx < 0) {
-            return null;
-        }
-        // Find the colon after the field name
-        int colonIdx = json.indexOf(':', idx + pattern.length());
-        if (colonIdx < 0) {
-            return null;
-        }
-        // Find the value - could be a string or array
-        int valueStart = colonIdx + 1;
-        while (valueStart < json.length() && json.charAt(valueStart) == ' ') {
-            valueStart++;
-        }
-        if (valueStart >= json.length()) {
-            return null;
-        }
-        if (json.charAt(valueStart) == '"') {
-            // String value
-            int valueEnd = json.indexOf('"', valueStart + 1);
-            if (valueEnd > valueStart) {
-                return json.substring(valueStart + 1, valueEnd);
-            }
-        }
-        return null;
-    }
-
-    /** Parse column arrays from JSON change data. */
-    private List<WalChange.ColumnValue> parseJsonColumns(
-            String json, String namesKey, String typesKey, String valuesKey) {
-        List<String> names = extractJsonArray(json, namesKey);
-        List<String> types = extractJsonArray(json, typesKey);
-        List<String> values = extractJsonArray(json, valuesKey);
-
-        List<WalChange.ColumnValue> columns = new ArrayList<>();
-        if (names == null) {
-            return columns;
-        }
-
-        for (int i = 0; i < names.size(); i++) {
-            String name = names.get(i);
-            String type = (types != null && i < types.size()) ? types.get(i) : "unknown";
-            String value = (values != null && i < values.size()) ? values.get(i) : null;
-
-            // Strip quotes from values like 'Alice' -> Alice
-            if (value != null && value.startsWith("'") && value.endsWith("'")) {
-                value = value.substring(1, value.length() - 1);
-            }
-
-            // Map GaussDB type name to OID (approximate)
-            int typeOid = mapTypeNameToOid(type);
-            boolean isNull = "null".equalsIgnoreCase(value);
-
-            columns.add(new WalChange.ColumnValue(name, typeOid, isNull ? null : value, isNull));
-        }
-        return columns;
-    }
-
-    /** Extract a JSON array field as a list of strings. */
-    private List<String> extractJsonArray(String json, String fieldName) {
-        List<String> result = new ArrayList<>();
-        String pattern = "\"" + fieldName + "\"";
-        int idx = json.indexOf(pattern);
-        if (idx < 0) {
-            return result;
-        }
-        int colonIdx = json.indexOf(':', idx + pattern.length());
-        if (colonIdx < 0) {
-            return result;
-        }
-        int arrayStart = json.indexOf('[', colonIdx);
-        if (arrayStart < 0) {
-            return result;
-        }
-        int arrayEnd = json.indexOf(']', arrayStart);
-        if (arrayEnd < 0) {
-            return result;
-        }
-        String arrayContent = json.substring(arrayStart + 1, arrayEnd);
-
-        // Parse comma-separated quoted strings
-        for (String item : arrayContent.split(",")) {
-            item = item.trim();
-            if (item.startsWith("\"") && item.endsWith("\"")) {
-                result.add(item.substring(1, item.length() - 1));
-            } else if (!item.isEmpty()) {
-                result.add(item);
-            }
-        }
-        return result;
-    }
-
-    /** Map GaussDB type name to approximate PostgreSQL type OID. */
-    private int mapTypeNameToOid(String typeName) {
-        if (typeName == null) {
-            return 25; // text
-        }
-        switch (typeName.toLowerCase()) {
-            case "integer":
-            case "int":
-            case "int4":
-                return 23;
-            case "bigint":
-            case "int8":
-                return 20;
-            case "smallint":
-            case "int2":
-                return 21;
-            case "boolean":
-            case "bool":
-                return 16;
-            case "real":
-            case "float4":
-                return 700;
-            case "double precision":
-            case "float8":
-                return 701;
-            case "numeric":
-            case "decimal":
-                return 1700;
-            case "character varying":
-            case "varchar":
-                return 1043;
-            case "character":
-            case "char":
-                return 1042;
-            case "text":
-                return 25;
-            case "timestamp without time zone":
-            case "timestamp":
-                return 1114;
-            case "timestamp with time zone":
-            case "timestamptz":
-                return 1184;
-            case "date":
-                return 1082;
-            case "time":
-            case "time without time zone":
-                return 1083;
-            case "bytea":
-                return 17;
-            case "uuid":
-                return 2950;
-            default:
-                return 25; // fallback to text
         }
     }
 
