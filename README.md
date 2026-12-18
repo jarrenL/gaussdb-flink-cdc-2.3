@@ -17,7 +17,8 @@ CMS 切换和节点故障恢复需要在目标 HCS 版本实测。普通 Distrib
   该坐标用于本地构建。源码仓库不存放驱动 JAR，Release 的 fat 包内置配套驱动。
 - `2.3` 是 Flink CDC 版本，不是 Flink 引擎版本。
 
-先从你有权使用的 GaussDB 产品介质取得配套 `gaussdbjdbc.jar`，导入本地仓库：
+直接使用 Release 包可跳到[选择部署包](#选择部署包)。从源码构建时，先从有权使用的
+GaussDB 产品介质取得配套 `gaussdbjdbc.jar`，按以下命令导入本地 Maven 仓库并构建。
 
 ```bash
 mvn install:install-file -Dfile=/path/to/gaussdbjdbc.jar \
@@ -37,16 +38,45 @@ mvn -Pflink-1.16 clean verify
 | 部署包 | 适用环境 | 需要额外部署的驱动 |
 | --- | --- | --- |
 | `gaussdb-flink-cdc-2.3-0.1.0-SNAPSHOT-fat.jar` | 集群尚未安装 GaussDB JDBC | 无，已内置 507 CloudNative |
-| `gaussdb-flink-cdc-2.3-0.1.0-SNAPSHOT-thin.jar` | 集群统一管理 JDBC 驱动 | 上述版本的 `gaussdbjdbc.jar` |
+| `gaussdb-flink-cdc-2.3-0.1.0-SNAPSHOT-thin.jar` | 集群统一管理 JDBC 驱动 | [`$FLINK_HOME/lib/gaussdbjdbc.jar`](#外置驱动位置) |
 
 两个包都包含官方 CDC 2.3、Debezium、Kafka Connect、Jackson 和重定位的 MVStore。
-Flink 引擎及 SLF4J 由运行环境提供。SQL Client 部署时将所选包及所需驱动放入
-`$FLINK_HOME/lib/`，重启相关进程。不要同时加载两个包、旧版连接器或重复驱动。
+Flink 引擎及 SLF4J 由运行环境提供。不要同时加载两个包、旧版连接器或重复驱动。
 在下载目录可用 `shasum -a 256 -c SHA256SUMS` 校验两个附件。
 
 为兼容旧脚本，本地构建仍生成与 fat 内容相同的 `-all.jar`。无后缀的普通 Maven JAR
 只含连接器自身，单独部署时会缺少运行依赖。驱动及其他依赖的许可声明随对应包保留，
 见包内的 `META-INF/LICENSE` 和相关 NOTICE 文件。
+
+### 外置驱动位置
+
+使用 **thin 包**时，把另行准备的 **507 CloudNative JDK8** 驱动放到
+`$FLINK_HOME/lib/gaussdbjdbc.jar`。例如 Flink 安装在 `/opt/flink` 时，完整路径为
+`/opt/flink/lib/gaussdbjdbc.jar`。**fat 包和旧版命名的 `-all.jar` 已内置驱动，无需另放。**
+
+在 Standalone 集群上，提交客户端、JobManager 和**每个 TaskManager** 使用的 Flink
+安装目录都要有这份驱动。共用同一目录时复制一次即可。只导入本地 Maven 仓库或把驱动
+放在作业 JAR 旁边，无法让集群自动加载它。
+
+```bash
+cp /path/to/gaussdbjdbc.jar "$FLINK_HOME/lib/gaussdbjdbc.jar"
+```
+
+- 使用 SQL Client 时，把选定的连接器 JAR 也放进上述各处的 `$FLINK_HOME/lib/`。
+- 用 `flink run` 提交内置 `HcsSmokeJob` 时，直接指定连接器 JAR，无需再把它复制到 `lib/`。
+
+更新 `lib/` 后重启相关 JobManager 和 TaskManager，并重新打开已启动的 SQL Client。
+详见 [Flink 1.16 类加载说明](https://github.com/apache/flink/blob/release-1.16/docs/content/docs/ops/debugging/debugging_classloading.md)。
+
+按 SQL Client 方式部署 thin 包后，可在各节点执行以下命令检查本机驱动，无需连接数据库。
+
+```bash
+java -cp "$FLINK_HOME/lib/*" \
+  com.ververica.cdc.connectors.gaussdb.examples.HcsConnectionDiagnostics --driver-only
+```
+
+确认输出包含 `driver.codeSource.file=gaussdbjdbc.jar`，并核对 `driver.codeSource.sha256`
+与上文的驱动校验值一致。
 
 ## 接入前提
 
@@ -181,7 +211,8 @@ env.addSource(new GaussDBSource<>(config, new JsonDebeziumDeserializationSchema(
     .uid("gaussdb-hcs-cdc23").setParallelism(1).print();
 ```
 
-可直接提交内置测试作业：
+下面以 fat 包提交内置测试作业。使用 thin 包时，先按[外置驱动位置](#外置驱动位置)
+部署驱动，再把命令中的 `-fat.jar` 换成 `-thin.jar`。
 
 ```bash
 cp examples/hcs.example.properties /secure/path/hcs.properties
