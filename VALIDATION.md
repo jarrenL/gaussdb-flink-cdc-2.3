@@ -1,5 +1,25 @@
 # 验证记录
 
+## 2026-12-18 F-1R 单引号与 UPDATE 回放
+
+Round 2 修订报告已撤回 F-2R。对照测试中，`2d21c03` 解析合成的混合字符 UPDATE 时
+可复现 `convert:228` 的整数转换异常。上一版 fat 包（SHA-256 前缀 `f209abf38d12`）
+在相同输入和 checkpoint 恢复测试中均正确保留相邻定点数与整数列。此次未改动位点、
+回放过滤或 ACK 逻辑。
+
+修复前在本地复现了 SQL 单引号翻倍，涉及新值、旧键和磁盘合并后的更新值。修复后验证
+仅对带 SQL 包裹的 WAL 值还原一次，覆盖连续单引号、首尾引号、混合转义、未包裹原值、
+JDBC 原值、JSON 和 RowData 输出。用 507 驱动与模拟 CopyDual 生成同一事务中的两条
+UPDATE，通过 CDC 2.3 嵌入式引擎和内存 checkpoint 状态验证取消前与恢复后的前后镜像、
+已确认前缀过滤、后续事务输出和 checkpoint 完成后的 ACK。
+
+`scripts/verify-matrix.sh -o` 在 Flink 1.13.6、1.14.6、1.15.4、1.16.3 各通过
+196 项测试，失败、错误、跳过均为 0。`mvn -o spotless:check` 通过。Java 8 直接加载
+1.16.3 构建的 thin 和 fat 包，各通过 18 项 WAL JSON 和 2 项框架 checkpoint 测试、
+驱动来源与 Factory 检查，以及 64 MiB 堆上限下的 5 万行落盘检查。启动和恢复日志中的
+两个连接器 SHA-256 均与对应 JAR 一致。尚未对本次修复执行目标 HCS 实机复测，
+复测步骤见[特殊字符与回放验证](docs/HCS_WAL_JSON.md)。
+
 ## 2026-12-18 thin 和 fat 部署包
 
 基于 `0958ca4` 的 WAL 修复。Flink 1.16.3 构建的 thin 需外置 507 CloudNative

@@ -48,7 +48,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** 507 CopyDual frames through the connector and the official CDC 2.3 serializers. */
-class HcsWalJsonTest {
+public class HcsWalJsonTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String COMMIT = "0/64,0/2,0/2000";
     private static final String INSERT =
@@ -59,6 +59,25 @@ class HcsWalJsonTest {
 
     private static String insert(int id, String nameJson) {
         return INSERT + "[\"" + id + "\"," + nameJson + ",\"1.00\",\"1\"]}";
+    }
+
+    /** Replay the same 507 frames on a fresh stream for each checkpoint harness run. */
+    public static List<WalChange> decodeUpdates(String start, String commit) throws Exception {
+        Session session = new Session(start);
+        WalReplicationStream wal = session.connector();
+        session.packet("0/65,0/1,0/1010", "BEGIN CSN: 101");
+        String prefix = INSERT.replace("INSERT", "UPDATE");
+        String oldKey =
+                "\"old_keys_name\":[\"id\"],\"old_keys_type\":[\"integer\"],"
+                        + "\"old_keys_val\":[\"911\"]}";
+        session.packet(
+                "0/65,0/1,0/1020",
+                prefix + "[\"911\",\"'upd \\\"x\\\" 😀,comma'\",\"1.00\",\"1\"]," + oldKey);
+        session.packet(
+                "0/65,0/1,0/1030",
+                prefix + "[\"911\",\"'O''Connor, it''''s'\",\"2.00\",\"2\"]," + oldKey);
+        session.packet(commit, "COMMIT XID: 2");
+        return wal.readChanges(100);
     }
 
     private static SourceRecord transaction(String... events) throws Exception {
@@ -109,6 +128,30 @@ class HcsWalJsonTest {
     }
 
     @Test
+    void sqlDoubledQuotesAreDecodedOnceOnlyInsideSqlLiterals() throws Exception {
+        List<JsonNode> rows =
+                jsonRows(
+                        transaction(
+                                insert(1, "\"'O''Brien'\""),
+                                insert(2, "\"'it''''s'\""),
+                                insert(3, "\"'a''b''c'\""),
+                                insert(4, "\"''''\""),
+                                insert(5, "\"'''quoted'''\""),
+                                insert(6, "\"O''Brien\""),
+                                insert(7, "\"'a\\u0027\\u0027b,\\\"c\\\"😀\\\\d\\n'\"")));
+        assertThat(rows)
+                .extracting(row -> row.at("/after/name").textValue())
+                .containsExactly(
+                        "O'Brien",
+                        "it''s",
+                        "a'b'c",
+                        "'",
+                        "'quoted'",
+                        "O''Brien",
+                        "a'b,\"c\"😀\\d\n");
+    }
+
+    @Test
     void reportedCommaRowKeepsItsIntegerStock() throws Exception {
         JsonNode after = jsonRows(transaction(insert(911, "\"comma,inside\""))).get(0).get("after");
         assertThat(after.get("name").textValue()).isEqualTo("comma,inside");
@@ -120,6 +163,7 @@ class HcsWalJsonTest {
         String[] names = {
             "ascii",
             "comma,inside",
+            "O'Brien, it''s",
             "C:\\path\\file",
             "one\ntwo",
             "全角，逗号",
@@ -131,7 +175,10 @@ class HcsWalJsonTest {
         };
         String[] events = new String[names.length];
         for (int i = 0; i < names.length; i++)
-            events[i] = insert(910 + i, JSON.writeValueAsString(names[i]));
+            events[i] =
+                    insert(
+                            910 + i,
+                            JSON.writeValueAsString("'" + names[i].replace("'", "''") + "'"));
         SourceRecord batch = transaction(events);
         List<JsonNode> rows = jsonRows(batch);
         assertThat(rows).hasSize(names.length);
@@ -170,18 +217,18 @@ class HcsWalJsonTest {
     void updateAndDeleteDecodeOldKeysIndependently() throws Exception {
         String old =
                 "\"old_keys_name\":[\"id\",\"name\"],\"old_keys_type\":[\"integer\",\"text\"],"
-                        + "\"old_keys_val\":[\"911\",\"'old,\\\"name\\\"]'\"]";
+                        + "\"old_keys_val\":[\"911\",\"'old''s,\\\"name\\\"]'\"]";
         String update =
                 "{\"table_name\":\"public.t\",\"op_type\":\"UPDATE\","
                         + old
                         + ",\"columns_name\":[\"id\",\"name\"],\"columns_type\":[\"integer\",\"text\"],"
-                        + "\"columns_val\":[911,\"'new,\\\\name\\n'\"]}";
+                        + "\"columns_val\":[911,\"'new''s,\\\\name\\n'\"]}";
         String delete = "{\"table_name\":\"public.t\",\"op_type\":\"DELETE\"," + old + "}";
         List<JsonNode> rows = jsonRows(transaction(update, delete));
         assertThat(rows).hasSize(2);
         for (JsonNode row : rows)
-            assertThat(row.at("/before/name").textValue()).isEqualTo("old,\"name\"]");
-        assertThat(rows.get(0).at("/after/name").textValue()).isEqualTo("new,\\name\n");
+            assertThat(row.at("/before/name").textValue()).isEqualTo("old's,\"name\"]");
+        assertThat(rows.get(0).at("/after/name").textValue()).isEqualTo("new's,\\name\n");
         assertThat(rows.get(1).get("after").isNull()).isTrue();
     }
 
@@ -211,7 +258,7 @@ class HcsWalJsonTest {
         types.put("stock", 23);
         SnapshotTable table =
                 new SnapshotTable("public", "t", types, Collections.singletonList("id"));
-        String original = "jdbc,\\n", updated = "李四😀\"quote\",]\\n\n";
+        String original = "'jdbc''s,\\n'", updated = "李四😀\"quote\",O''Brien]\\n\n";
         try (SnapshotBackfillBuffer buffer =
                 new SnapshotBackfillBuffer(TestConfig.config(), Collections.singletonList(table))) {
             for (int id : new int[] {910, 911}) {
@@ -229,7 +276,7 @@ class HcsWalJsonTest {
                                         new WalChange.ColumnValue("stock", 23, "1", false))));
             }
             String update =
-                    insert(911, JSON.writeValueAsString("'" + updated + "'"))
+                    insert(911, JSON.writeValueAsString("'" + updated.replace("'", "''") + "'"))
                             .replace("INSERT", "UPDATE")
                             .replace(
                                     "]}",

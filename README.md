@@ -78,6 +78,10 @@ java -cp "$FLINK_HOME/lib/*" \
 确认输出包含 `driver.codeSource.file=gaussdbjdbc.jar`，并核对 `driver.codeSource.sha256`
 与上文的驱动校验值一致。
 
+提交或恢复作业后，在 TaskManager 的 INFO 日志搜索 `HCS source starting`。使用原版
+Release 包时，`walJarSha256` 和 `deserializerJarSha256` 都应与本次所选连接器 JAR 在
+`SHA256SUMS` 中的值一致。无法读取类所在文件时显示 `unavailable`。
+
 ## 接入前提
 
 1. 确认实例运行的是 HCS **透明多写**形态，并使用与其配套的 507 驱动。
@@ -168,6 +172,8 @@ JSON 模式下，UPDATE/DELETE 的 `before` 只包含 WAL 实际提供的旧列�
 非主键旧值会缺席，不会被填成 NULL。协议明确返回的 NULL 仍保留为 NULL，连接器不会
 另查当前表去猜测历史值。HCS 复制报文会严格按 UTF-8 解码，遇到非法字节直接报错。
 WAL JSON 使用 Jackson 按字段解码，逗号、双引号、反斜杠和换行按原值传递。
+对插件用 SQL 单引号包裹的值，内部成对的单引号只还原一次，例如 `'O''Brien'` 还原为
+`O'Brien`。JDBC 全量值不做此转换。
 旧包可能产生静默错列或转义失真。若旧任务在含逗号的记录上反复失败，请保留原槽及
 checkpoint，见[特殊字符复测、升级与历史对账](docs/HCS_WAL_JSON.md)。
 

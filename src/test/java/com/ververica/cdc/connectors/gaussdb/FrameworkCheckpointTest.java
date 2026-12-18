@@ -22,9 +22,13 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ververica.cdc.connectors.gaussdb.internal.GaussDBSourceTask;
 import com.ververica.cdc.connectors.gaussdb.internal.TransactionDeserializer;
 import com.ververica.cdc.connectors.gaussdb.internal.snapshot.JdbcSnapshotAccess;
+import com.ververica.cdc.connectors.gaussdb.internal.wal.HcsWalJsonTest;
+import com.ververica.cdc.connectors.gaussdb.internal.wal.ReplicationPosition;
 import com.ververica.cdc.connectors.gaussdb.internal.wal.WalChange;
 import com.ververica.cdc.connectors.gaussdb.internal.wal.WalReplicationStream;
 import com.ververica.cdc.debezium.DebeziumSourceFunction;
@@ -120,6 +124,12 @@ class FrameworkCheckpointTest {
         final AtomicReference<String> start = new AtomicReference<>(),
                 position = new AtomicReference<>();
         final WalReplicationStream stream = mock(WalReplicationStream.class);
+
+        String awaitStart() throws InterruptedException {
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (start.get() == null && System.nanoTime() < end) Thread.sleep(10);
+            return start.get();
+        }
 
         Session() throws Exception {
             doAnswer(
@@ -280,6 +290,15 @@ class FrameworkCheckpointTest {
             }
         }
 
+        void awaitRows(int count) throws Exception {
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (output.size() < count && System.nanoTime() < end) {
+                if (running.isDone()) running.get();
+                Thread.sleep(10);
+            }
+            assertThat(output).hasSize(count);
+        }
+
         public void close() throws Exception {
             release.countDown();
             source.cancel();
@@ -311,9 +330,7 @@ class FrameworkCheckpointTest {
             h.source.notifyCheckpointComplete(1);
             assertThat(first.acknowledgements).containsExactly(FIRST);
             first.batches.add(Collections.singletonList(row(3, SECOND)));
-            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            while (h.output.size() < 3 && System.nanoTime() < end) Thread.sleep(10);
-            assertThat(h.output).hasSize(3);
+            h.awaitRows(3);
             h.snapshot(2);
             h.source.notifyCheckpointAborted(2);
             assertThat(first.acknowledgements).containsExactly(FIRST);
@@ -321,15 +338,71 @@ class FrameworkCheckpointTest {
         session = new Session();
         Session restored = session;
         try (Harness h = new Harness(saved, false)) {
-            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            while (restored.start.get() == null && System.nanoTime() < end) Thread.sleep(10);
-            assertThat(restored.start.get()).isEqualTo(FIRST);
+            assertThat(restored.awaitStart()).isEqualTo(FIRST);
             restored.batches.add(Collections.singletonList(row(3, SECOND)));
             assertThat(h.firstRow.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(h.output).hasSize(1);
             h.snapshot(3);
             h.source.notifyCheckpointComplete(3);
             assertThat(restored.acknowledgements).containsExactly(SECOND);
+        }
+    }
+
+    @Test
+    @Timeout(40)
+    void uncheckpointedUpdateReplaysWithTheSameImagesAndFollowingTransaction() throws Exception {
+        ObjectMapper json = new ObjectMapper();
+        byte[] saved;
+        List<JsonNode> live = new ArrayList<>();
+        session = new Session();
+        try (Harness h = new Harness(null, false)) {
+            session.batches.add(Collections.singletonList(row(911, FIRST)));
+            h.awaitRows(1);
+            saved = h.snapshot(1);
+            h.source.notifyCheckpointComplete(1);
+            assertThat(session.start.get()).isEqualTo(ReplicationPosition.MULTI_PRIMARY_START);
+            session.batches.add(HcsWalJsonTest.decodeUpdates(session.start.get(), SECOND));
+            h.awaitRows(3);
+            for (String event : h.output.subList(1, 3)) {
+                JsonNode update = json.readTree(event);
+                assertThat(update.get("op").asText()).isEqualTo("u");
+                assertThat(update.get("before")).isEqualTo(json.readTree("{\"id\":911}"));
+                live.add(update);
+            }
+            assertThat(live.get(0).get("after"))
+                    .isEqualTo(
+                            json.readTree(
+                                    "{\"id\":911,\"name\":\"upd \\\"x\\\" 😀,comma\",\"price\":\"1.00\",\"stock\":1}"));
+            assertThat(live.get(1).get("after"))
+                    .isEqualTo(
+                            json.readTree(
+                                    "{\"id\":911,\"name\":\"O'Connor, it''s\",\"price\":\"2.00\",\"stock\":2}"));
+            assertThat(session.acknowledgements).containsExactly(FIRST);
+            // Cancel before the UPDATE is checkpointed.
+        }
+        session = new Session();
+        try (Harness h = new Harness(saved, false)) {
+            assertThat(session.awaitStart()).isEqualTo(FIRST);
+            // Include a previously committed prefix, as a slot can restart before the checkpoint.
+            List<WalChange> replay = new ArrayList<>();
+            replay.add(row(911, FIRST));
+            replay.addAll(HcsWalJsonTest.decodeUpdates(session.start.get(), SECOND));
+            session.batches.add(replay);
+            h.awaitRows(2);
+            for (int i = 0; i < live.size(); i++) {
+                JsonNode restored = json.readTree(h.output.get(i));
+                for (String field : Arrays.asList("op", "before", "after"))
+                    assertThat(restored.get(field)).isEqualTo(live.get(i).get(field));
+                assertThat(restored.at("/source/position").asText()).isEqualTo(SECOND);
+            }
+            String tail = "0/66,0/2,0/3000";
+            session.batches.add(Collections.singletonList(row(912, tail)));
+            h.awaitRows(3);
+            assertThat(json.readTree(h.output.get(2)).at("/after/id").asInt()).isEqualTo(912);
+            h.snapshot(2);
+            assertThat(session.acknowledgements).isEmpty();
+            h.source.notifyCheckpointComplete(2);
+            assertThat(session.acknowledgements).containsExactly(tail);
         }
     }
 }

@@ -194,8 +194,15 @@ final class WalJsonDecoder {
                 String value = values.get(i);
                 // The plugin emits SQL NULL as the unquoted sentinel and text as e.g. 'null'.
                 boolean isNull = value == null || "null".equalsIgnoreCase(value);
-                if (!isNull && value.length() >= 2 && value.startsWith("'") && value.endsWith("'"))
+                if (!isNull
+                        && value.length() >= 2
+                        && value.startsWith("'")
+                        && value.endsWith("'")) {
+                    // Jackson decoded the JSON layer. Undo SQL quote doubling exactly once,
+                    // only for plugin-quoted literals (including old keys), never raw text.
                     value = value.substring(1, value.length() - 1);
+                    if (value.contains("''")) value = value.replace("''", "'");
+                }
                 columns.add(
                         new WalChange.ColumnValue(
                                 names.get(i),

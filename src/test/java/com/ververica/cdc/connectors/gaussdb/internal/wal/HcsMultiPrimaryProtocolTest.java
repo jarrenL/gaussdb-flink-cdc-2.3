@@ -146,11 +146,13 @@ class HcsMultiPrimaryProtocolTest {
     }
 
     static class Session {
+        final String start;
         final Deque<byte[]> packets = new ArrayDeque<>();
         final List<byte[]> replies = new ArrayList<>();
         final com.huawei.gaussdb.jdbc.replication.MultiPrimaryReplicationStream nativeStream;
 
         Session(String start) {
+            this.start = start;
             com.huawei.gaussdb.jdbc.copy.CopyDual transport =
                     (com.huawei.gaussdb.jdbc.copy.CopyDual)
                             Proxy.newProxyInstance(
@@ -240,7 +242,7 @@ class HcsMultiPrimaryProtocolTest {
             set(wal, "replicationStream", nativeStream);
             set(wal, "useReplicationApi", true);
             set(wal, "running", true);
-            set(wal, "lastLsn", ReplicationPosition.MULTI_PRIMARY_START);
+            set(wal, "lastLsn", start);
             return wal;
         }
     }

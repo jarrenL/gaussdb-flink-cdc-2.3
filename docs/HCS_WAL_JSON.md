@@ -30,12 +30,39 @@
 新旧镜像可以有不同的列数。JSON 字符串只解码一次，JDBC 全量字段不会再经过 JSON 解码。
 
 沿用原插件报文约定，JSON 的 `null` 和无 SQL 单引号的字符串 `"null"`（忽略大小写）
-视为数据库 NULL，`"'null'"` 保留为文本，`"''"` 保留为空串。只去掉插件包在值两侧的
-一层 SQL 单引号。若不同插件或版本对文本与 NULL 使用相同编码，需要另核实原始报文。
+视为数据库 NULL，`"'null'"` 保留为文本，`"''"` 保留为空串。若不同插件或版本对文本与
+NULL 使用相同编码，需要另核实原始报文。
 
 JSON 语法错误、字段重复、所需列数组缺失或长度不一致等情况会中止读取。
 同一条流不能跨过坏帧继续发布剩余事务。三段位点、checkpoint 状态和 ACK 时机保持不变。
 诊断范围与 `unavailable` 的含义见 [FAIL-03](HCS_LOW_SIGNAL_SOCKET_FAILURE.md)。
+
+## F-1R 单引号翻倍
+
+Jackson 解开 JSON 转义后，`columns_val` 和 `old_keys_val` 中的文本还可能是 SQL
+字面量。去掉一层外围单引号后，将内部每对单引号还原成一个，执行一次。示例如下。
+
+| WAL JSON 数组元素 | 期望输出 |
+| --- | --- |
+| `"'O''Brien'"` | `O'Brien` |
+| `"'it''''s'"` | `it''s`（原文有两个单引号） |
+| `"'a''b''c'"` | `a'b'c` |
+| `"''''"` | 一个单引号 |
+| `"O''Brien"` | `O''Brien`（没有 SQL 包裹） |
+
+JDBC 读取的原值和已解码后落盘的行不会再次转换。升级只影响之后解码的 WAL。
+已写入下游的历史值应与可信源数据逐行核对，直接全局替换会破坏原本连续的单引号。
+
+复测时用新进程提交作业，记录 JobID、提交包的 SHA-256 和最近成功的 checkpoint。
+核对初次运行和恢复时 TaskManager 的 `HCS source starting` 日志。使用原版发布包时，
+`walJarSha256` 和 `deserializerJarSha256` 应与该包的校验值相同。日志缺失或显示
+`unavailable` 时，按 JobID 核对实际分发的文件，同时排查集群 `lib/` 中的旧连接器。
+仅核对提交机下载目录中的 JAR 无法确认作业用的是哪一份。
+
+在同一事务中连续更新同一主键，分别写入 `upd "x" 😀,comma` 和 `O'Connor, it''s`，
+保留后面的定点数及整数列。待事件输出后，在下一次 checkpoint 完成前停止测试作业，
+从本事务之前的已完成 checkpoint 恢复。逐条比较两次的 `before`、`after`、操作和
+提交位点，并确认下一笔事务可达。使用专用测试槽，保留原槽和所需 WAL。
 
 ## 内网验收
 
@@ -54,7 +81,7 @@ JSON 语法错误、字段重复、所需列数组缺失或长度不一致等情
 4. 在 TaskManager 日志查对应尝试的 `phase=`。连接失败、槽冲突、一致性拒绝按实际阶段
    分类。合法逗号行现在应正常输出，列转换失败可用本地测试注入，无需在业务库制造坏数据。
 
-本地复跑可执行 `mvn -Pflink-1.16 -Dtest=HcsWalJsonTest,ConfigurationAndRowTest,ReplicationStatusTaskTest,InitialSnapshotConsistencyGuardTest test`。
+本地复跑可执行 `mvn -Pflink-1.16 -Dtest=HcsWalJsonTest,FrameworkCheckpointTest,ConfigurationAndRowTest,ReplicationStatusTaskTest,InitialSnapshotConsistencyGuardTest test`。
 需要预先安装 [README](../README.md) 指定的驱动。
 
 ## O-1 恢复延迟

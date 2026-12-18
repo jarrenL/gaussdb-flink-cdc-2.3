@@ -83,6 +83,12 @@ public class GaussDBSourceTask extends SourceTask {
                             ? ReplicationPosition.MULTI_PRIMARY_START
                             : requirePosition(offset);
             acknowledged = lastRead;
+            if (LOG.isInfoEnabled())
+                LOG.info(
+                        "HCS source starting (restored={}, startPosition={}, {})",
+                        offset != null,
+                        lastRead,
+                        JarDiagnostics.describe());
             phase = "CONNECT_SQL";
             sqlConnection = connect(config);
             if (config.initialSnapshot()) {

@@ -23,12 +23,12 @@ import com.huawei.gaussdb.jdbc.core.BaseConnection;
 import com.huawei.gaussdb.jdbc.core.ReplicationProtocol;
 import com.huawei.gaussdb.jdbc.replication.fluent.logical.LogicalReplicationOptions;
 import com.ververica.cdc.connectors.gaussdb.GaussDBConfig;
+import com.ververica.cdc.connectors.gaussdb.internal.JarDiagnostics;
 import java.io.InputStream;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -140,14 +140,6 @@ public final class HcsConnectionDiagnostics {
             System.out.println("driver.codeSource.sha256=unavailable: directory");
             return;
         }
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (InputStream in = Files.newInputStream(path)) {
-            byte[] buffer = new byte[8192];
-            int n;
-            while ((n = in.read(buffer)) != -1) digest.update(buffer, 0, n);
-        }
-        StringBuilder hash = new StringBuilder();
-        for (byte b : digest.digest()) hash.append(String.format("%02x", b & 0xff));
-        System.out.println("driver.codeSource.sha256=" + hash);
+        System.out.println("driver.codeSource.sha256=" + JarDiagnostics.sha256(path));
     }
 }
