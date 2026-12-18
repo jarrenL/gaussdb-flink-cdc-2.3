@@ -1,5 +1,19 @@
 # 验证记录
 
+## 2026-12-18 thin 和 fat 部署包
+
+基于 `0958ca4` 的 WAL 修复。Flink 1.16.3 构建的 thin 需外置 507 CloudNative
+驱动，fat 内置同版驱动。逐项检查确认 thin 不含驱动实现，fat 多出的文件均来自驱动，
+共有条目中仅合并后的 `META-INF/LICENSE` 不同。两包都有 Flink SQL Factory SPI、
+官方 CDC 2.3、Jackson、Debezium、Kafka Connect 和重定位后的 MVStore。
+未打入 Flink streaming 引擎及 SLF4J。发布文件校验值见 Release 的 `SHA256SUMS`。
+
+JDK 11 仅指定 source/target 8 时，Java 8 执行测试曾在 `ByteBuffer.position(int)`
+遇到 `NoSuchMethodError`。改为 JDK 9 及以上使用 `--release 8`，重新执行
+`scripts/verify-matrix.sh -o`，四个 Flink 版本各 194 项测试通过，失败、错误、跳过均为 0。
+Java 8 直接加载最终两种部署包，分别通过驱动来源检查、Factory 发现、17 项
+`HcsWalJsonTest` 和 `-Xmx64m` 下的 50000 行落盘读取与清理检查。未连接真实 HCS 租户。
+
 ## 2026-12-18 WAL JSON 解码和故障诊断
 
 以 `2d21c03` 为对照，使用 507 驱动、受控 CopyDual 和合成事务，在旧代码上复现了

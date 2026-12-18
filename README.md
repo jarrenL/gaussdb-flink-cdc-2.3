@@ -12,9 +12,9 @@ CMS 切换和节点故障恢复需要在目标 HCS 版本实测。普通 Distrib
 
 - 官方 Flink CDC：2.3.0；目标引擎范围 Flink 1.13–1.16。
 - 默认构建：Flink 1.16.3；其他 profile：`flink-1.13`（1.13.6）、`flink-1.14`（1.14.6）、`flink-1.15`（1.15.4）。
-- Java 8 字节码，当前构建和测试使用 JDK 11。
+- Java 8 字节码，当前构建和测试使用 JDK 11，编译时通过 `--release 8` 限定 Java API。
 - 驱动：配套 **507 CloudNative JDK8**，本地 Maven 坐标为 `507.0.0.b071-cloudnative-jdk8`。
-  该坐标不表示公开 Maven 仓库中有对应发行包。本仓库不上传华为驱动二进制。
+  该坐标用于本地构建。源码仓库不存放驱动 JAR，Release 的 fat 包内置配套驱动。
 - `2.3` 是 Flink CDC 版本，不是 Flink 引擎版本。
 
 先从你有权使用的 GaussDB 产品介质取得配套 `gaussdbjdbc.jar`，导入本地仓库：
@@ -30,9 +30,23 @@ mvn -Pflink-1.16 clean verify
 `68391de275ff60c4a747d6e0d39df1259439d8fde8bf2c4d2b087790cb6896c2`。
 不同配套驱动需重新执行协议测试，不要用 506 驱动替换。
 
-`target/gaussdb-flink-cdc-2.3-0.1.0-SNAPSHOT-all.jar` 包含 CDC 2.3、Debezium/Kafka Connect
-及 GaussDB 驱动；Flink 引擎依赖为 provided。SQL Client 部署时将该包放入 Flink `lib` 并重启相关进程。
-普通无 classifier 的 JAR 不含上述依赖。不要同时加载旧版 GaussDB 连接器或重复 JDBC 驱动。
+### 选择部署包
+
+从 [GitHub Releases](https://github.com/jarrenL/gaussdb-flink-cdc-2.3/releases) 下载，或在上述构建完成后从 `target/` 选一个。
+
+| 部署包 | 适用环境 | 需要额外部署的驱动 |
+| --- | --- | --- |
+| `gaussdb-flink-cdc-2.3-0.1.0-SNAPSHOT-fat.jar` | 集群尚未安装 GaussDB JDBC | 无，已内置 507 CloudNative |
+| `gaussdb-flink-cdc-2.3-0.1.0-SNAPSHOT-thin.jar` | 集群统一管理 JDBC 驱动 | 上述版本的 `gaussdbjdbc.jar` |
+
+两个包都包含官方 CDC 2.3、Debezium、Kafka Connect、Jackson 和重定位的 MVStore。
+Flink 引擎及 SLF4J 由运行环境提供。SQL Client 部署时将所选包及所需驱动放入
+`$FLINK_HOME/lib/`，重启相关进程。不要同时加载两个包、旧版连接器或重复驱动。
+在下载目录可用 `shasum -a 256 -c SHA256SUMS` 校验两个附件。
+
+为兼容旧脚本，本地构建仍生成与 fat 内容相同的 `-all.jar`。无后缀的普通 Maven JAR
+只含连接器自身，单独部署时会缺少运行依赖。驱动及其他依赖的许可声明随对应包保留，
+见包内的 `META-INF/LICENSE` 和相关 NOTICE 文件。
 
 ## 接入前提
 
@@ -174,7 +188,7 @@ cp examples/hcs.example.properties /secure/path/hcs.properties
 # 在本地编辑连接信息，避免提交真实凭据。
 chmod 600 /secure/path/hcs.properties
 flink run -c com.ververica.cdc.connectors.gaussdb.examples.HcsSmokeJob \
-  target/gaussdb-flink-cdc-2.3-0.1.0-SNAPSHOT-all.jar /secure/path/hcs.properties
+  target/gaussdb-flink-cdc-2.3-0.1.0-SNAPSHOT-fat.jar /secure/path/hcs.properties
 ```
 
 该作业并行度为 1，每 10 秒 checkpoint，输出 Debezium JSON。属性文件由提交进程读取。
